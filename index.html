@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>商业密集区可视化分析系统</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+
+    <style>
+        html, body, #map {
+            height: 100%;
+            margin: 0;
+            padding: 0;
+        }
+
+        #controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 1000;
+            background: rgba(255,255,255,0.9);
+            padding: 10px;
+            border-radius: 6px;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+        }
+
+        #searchResults {
+            max-height: 200px;
+            overflow-y: auto;
+            margin-top: 5px;
+        }
+    </style>
+</head>
+<body>
+    <div id="controls">
+        <div>
+            <label>图层切换：</label>
+            <select id="layerSwitcher">
+                <option value="amap">高德地图 (GCJ-02)</option>
+                <option value="osm">OpenStreetMap (WGS84)</option>
+            </select>
+        </div>
+        <div style="margin-top:8px;">
+            <input type="text" id="keyword" placeholder="输入POI关键字" />
+            <button onclick="searchPOI()">搜索</button>
+        </div>
+        <div style="margin-top:8px;">
+            <button onclick="toggleHeatmap()">热力图</button>
+            <button onclick="analyzeServiceRadius()">服务半径分析</button>
+            <button onclick="locateUser()">定位</button>
+        </div>
+        <div id="searchResults"></div>
+    </div>
+    <div id="map"></div>
+
+    <script>
+        // 1. 初始化地图 (注意：高德是GCJ02，Leaflet默认WGS84，直接叠加会有偏移，此处仅演示代码逻辑修复)
+        // 删除了重复的 let map 声明
+        let map = L.map('map').setView([31.2304, 121.4737], 11);
+
+        // 2. 定义图层
+        // 高德底图 (XYZ方式)
+        let amapLayer = L.tileLayer('https://webrd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&style=7&x={x}&y={y}&z={z}', {
+            attribution: '高德地图'
+        }).addTo(map); // 默认添加高德
+
+        // OSM 底图
+        let osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; OpenStreetMap contributors'
+        });
+
+        let qgisLayer = L.tileLayer('https://qgiscloud.com/ygyygy070054/1234/{z}/{x}/{y}.png', {
+            attribution: 'Map data &copy; QGIS Cloud',
+            maxZoom: 18, // 根据实际发布设置调整，通常QGIS Cloud最大为18或20
+            tms: false   // 根据服务配置，通常默认为false
+        });
+
+        // 3. 图层切换逻辑
+        document.getElementById('layerSwitcher').addEventListener('change', function () {
+            if (this.value === 'osm') {
+                map.addLayer(osmLayer);
+                map.removeLayer(amapLayer);
+            } else {
+                map.addLayer(amapLayer);
+                map.removeLayer(osmLayer);
+            }
+        });
+
+        L.control.scale().addTo(map);
+
+        // 4. POI搜索 (使用高德 REST API)
+        let poiMarkers = [];
+        function searchPOI() {
+            let keyword = document.getElementById('keyword').value;
+            if (!keyword) return;
+            // 注意：Web端直接调用REST API可能存在跨域(CORS)问题，生产环境建议通过后端代理
+            // 这里的Key需要是 "Web服务" 类型的Key，不是 "Web端(JS API)" 的Key
+            fetch(`https://restapi.amap.com/v3/place/text?key=57cfd961aa124a2059a513f55a7e6a46&keywords=${encodeURIComponent(keyword)}&city=上海&output=JSON`)
+                .then(res => res.json())
+                .then(data => {
+                    poiMarkers.forEach(m => map.removeLayer(m));
+                    poiMarkers = [];
+                    let results = data.pois || [];
+                    let resultHtml = '';
+
+                    if (results.length === 0) {
+                        document.getElementById('searchResults').innerHTML = '无结果或Key配额超限';
+                        return;
+                    }
+
+                    results.forEach(poi => {
+                        let location = poi.location.split(',');
+                        let lng = parseFloat(location[0]);
+                        let lat = parseFloat(location[1]);
+
+                        // 注意：这里拿到的 lng, lat 是 GCJ-02 坐标
+                        // 如果底图是 OSM (WGS84)，这里显示会有偏移
+                        let marker = L.marker([lat, lng]).addTo(map)
+                            .bindPopup(`<b>${poi.name}</b><br>${poi.address}`);
+                        poiMarkers.push(marker);
+                        resultHtml += `<div onclick="flyToPOI(${lat},${lng})" style="cursor:pointer; border-bottom:1px solid #eee; padding:5px;">${poi.name}</div>`;
+                    });
+                    document.getElementById('searchResults').innerHTML = resultHtml;
+
+                    // 自动定位到第一个结果
+                    let firstLoc = results[0].location.split(',');
+                    map.setView([parseFloat(firstLoc[1]), parseFloat(firstLoc[0])], 15);
+                })
+                .catch(err => {
+                    console.error(err);
+                    alert("搜索出错，请检查控制台网络请求");
+                });
+        }
+
+        window.flyToPOI = function (lat, lng) {
+            map.setView([lat, lng], 17);
+        };
+
+        // 5. 热力图
+        let heatLayer = null;
+        function toggleHeatmap() {
+            if (heatLayer) {
+                map.removeLayer(heatLayer);
+                heatLayer = null;
+                return;
+            }
+            let heatData = [
+                [31.2304, 121.4737, 0.8],
+                [31.2204, 121.4837, 0.6],
+                [31.2404, 121.4637, 0.7]
+            ];
+            heatLayer = L.heatLayer(heatData, { radius: 25 }).addTo(map);
+        }
+
+        // 6. 服务半径
+        let serviceCircle = null;
+        function analyzeServiceRadius() {
+            if (serviceCircle) {
+                map.removeLayer(serviceCircle);
+                serviceCircle = null;
+                return;
+            }
+            let center = map.getCenter();
+            serviceCircle = L.circle(center, {
+                color: 'blue', fillColor: '#30f', fillOpacity: 0.2, radius: 1000
+            }).addTo(map);
+        }
+
+        // 7. 定位
+        function locateUser() {
+            if (!navigator.geolocation) { alert('浏览器不支持定位'); return; }
+            navigator.geolocation.getCurrentPosition(function (pos) {
+                let lat = pos.coords.latitude;
+                let lng = pos.coords.longitude;
+                // 注意：浏览器定位返回的是 WGS84
+                // 如果底图是高德，这里也会有偏移，需要纠偏算法(WGS84转GCJ02)
+                map.setView([lat, lng], 16);
+                L.marker([lat, lng]).addTo(map).bindPopup('您当前位置').openPopup();
+            }, function () { alert('定位失败'); });
+        }
+    </script>
+</body>
+</html>
+
